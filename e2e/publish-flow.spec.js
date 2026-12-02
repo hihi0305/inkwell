@@ -5,76 +5,119 @@
 // journey is run once per viewport, not just once at an arbitrary
 // default size.
 //
-// Registration has no client-side UI anywhere in Inkwell (only Section
-// 6.1a's LoginForm exists) -- every account so far has been created via
-// curl. This test creates its account the same way, via a direct API
-// call, then drives the real UI for the login/publish journey.
+// Accounts are now created through the real /register page (no API
+// shortcut). The tests run in order (serial): the desktop test registers,
+// publishes, logs out and logs back in; mobile and tablet then log in as
+// that same user and publish.
+//
+// Auth rate-limit budget: the server allows 5 requests to /api/auth/* per
+// IP per 10 minutes (Lecture 15) - deliberately NOT relaxed for tests.
+// This file makes 4 per run (1 register + 3 logins); no other spec calls
+// /api/auth. Consequences:
+// - Playwright retries a serial group as a whole, so a CI retry within the
+//   same 10 minutes would need 4 more requests and hits 429. A retry cannot
+//   hide a real failure; it fails too, with the explicit message below.
+// - Locally, playwright.config.js reuses an already-running dev server,
+//   which keeps its count: restart the server (or wait 10 minutes) before
+//   re-running this file.
 
 import { test, expect, devices } from "@playwright/test";
 
-let sharedEmail;
+const BASE = "http://localhost:5173";
+const PASSWORD = "correcthorse";
+const DISPLAY_NAME = "E2E Tester";
+const RATE_LIMIT_MESSAGE = "auth rate limit reached: restart the dev server or wait 10 minutes";
 
-test.beforeAll(async ({ request }) => {
-  const runId = Date.now();
-  sharedEmail = `e2e-${runId}@example.com`;
+test.describe.configure({ mode: "serial" });
 
-  const registerRes = await request.post("http://localhost:4000/api/auth/register", {
-    data: { email: sharedEmail, displayName: "E2E Tester", password: "correcthorse" },
+// One account per run, created by the first (desktop) test. A per-run
+// suffix avoids collisions with earlier runs against the same dev database.
+const email = `e2e-${Date.now()}-${Math.floor(Math.random() * 1e6)}@example.com`;
+
+// Submits an auth form and fails clearly if the rate limiter answered.
+async function submitAuthForm(page, path, buttonName) {
+  const [response] = await Promise.all([
+    page.waitForResponse((res) => res.url().endsWith(path) && res.request().method() === "POST"),
+    page.getByRole("button", { name: buttonName }).click(),
+  ]);
+  expect(response.status(), RATE_LIMIT_MESSAGE).not.toBe(429);
+  return response;
+}
+
+async function logIn(page) {
+  await page.goto(`${BASE}/login`);
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(PASSWORD);
+  const response = await submitAuthForm(page, "/api/auth/login", "Log In");
+  expect(response.status()).toBe(200);
+  await expect(page).toHaveURL(`${BASE}/`);
+  await expect(page.getByText(`Signed in as ${DISPLAY_NAME}`)).toBeVisible();
+}
+
+async function publishAndCheckFeed(page, title) {
+  await page.getByRole("link", { name: "Write", exact: true }).click();
+  await expect(page).toHaveURL(`${BASE}/write`);
+  await page.getByLabel("Title").fill(title);
+  await page.getByLabel("Body").fill("Published end to end.");
+  await page.getByRole("button", { name: "Publish" }).click();
+
+  // Back on the feed FIRST: on a failed publish the page stays on /write
+  // with the typed title still in the input, so checking text alone could
+  // pass against the leftover input value.
+  await expect(page).toHaveURL(`${BASE}/`);
+  await expect(page.getByRole("heading", { name: "Feed" })).toBeVisible();
+
+  // Then the real, user-visible outcome: the post and its author.
+  const post = page.getByRole("listitem").filter({
+    has: page.getByRole("heading", { name: title }),
   });
-  expect(registerRes.ok()).toBe(true);
-});
+  await expect(post).toBeVisible();
+  await expect(post.getByText(`By ${DISPLAY_NAME}`)).toBeVisible();
+}
 
-const viewports = [
+const desktop = { width: 1280, height: 800 };
+const otherViewports = [
   { name: "mobile", viewport: devices["iPhone 13"].viewport },
-  { name: "desktop", viewport: { width: 1280, height: 800 } },
-  { name: "tablet", viewport: { width: 768, height: 1024} },
+  { name: "tablet", viewport: { width: 768, height: 1024 } },
 ];
 
-for (const viewport of viewports) {
-  test.describe(`publish flow — ${viewport.name}`, () => {
-    test.use({ viewport: viewport.viewport });
+test.describe("account journey — desktop", () => {
+  test.use({ viewport: desktop });
 
-    test("a registered user can log in and publish a post", async ({ page, request }) => {
-	  // Verification fix: a fixed email/title collides across repeated
-	  // runs of this suite against the same dev database (no isolated
-	  // e2e database exists) -- register silently "fails" on a
-	  // duplicate but login still succeeds against the stale account,
-	  // and re-running the suite accumulates duplicate posts until
-	  // Playwright's strict-mode element matching breaks. A per-run
-	  // suffix sidesteps it.
-      const runId = Date.now();
-      const email = sharedEmail;
-      const title = `Hello from ${viewport.name} (${runId})`;
+  test("register through the UI, publish, log out and log back in", async ({ page }) => {
+    // Register through the real form.
+    await page.goto(`${BASE}/register`);
+    await page.getByLabel("Display name").fill(DISPLAY_NAME);
+    await page.getByLabel("Email").fill(email);
+    await page.getByLabel("Password").fill(PASSWORD);
+    const registerRes = await submitAuthForm(page, "/api/auth/register", "Register");
+    expect(registerRes.status()).toBe(201);
 
-      await page.goto("http://localhost:5173/login");
-	  
-	  // Section 4.1: real interaction, not simulated events - Playwright
-	  // drives an actual browser, so this exercises real focus order,
-	  // real touch/click handling, and real CSS layout.
-      await page.getByLabel("Email").fill(email);
-      await page.getByLabel("Password").fill("correcthorse");
-      await page.getByRole("button", { name: "Log In" }).click();
+    // Signed in and on the feed.
+    await expect(page).toHaveURL(`${BASE}/`);
+    await expect(page.getByText(`Signed in as ${DISPLAY_NAME}`)).toBeVisible();
 
-      await expect(page).toHaveURL("http://localhost:5173/");
+    await publishAndCheckFeed(page, `Hello from desktop (${Date.now()})`);
 
-      await page.getByRole("link", { name: "Write", exact: true }).click();
-      await page.getByLabel("Title").fill(title);
-      await page.getByLabel("Body").fill("Published end to end.");
-      await page.getByRole("button", { name: "Publish" }).click();
-	  
-	  // Verification fix: a bare getByText() here passes even when
-	  // publishing fails server-side, because it matches the leftover
-	  // value still sitting in the unsubmitted <input> -- the page
-	  // never navigates away on failure, so the typed text is still
-	  // technically "visible" on screen. Asserting the actual
-	  // navigation first, then scoping the text check to a real post
-	  // heading, makes this test fail the way it's supposed to when
-	  // publishing is actually broken.
-      await expect(page).toHaveURL("http://localhost:5173/");
-	  
-	  // Section 4.3 (UX testing): the actual, user-visible outcome -
-	  // the new post genuinely appears in the rendered feed.
-      await expect(page.getByRole("heading", { name: title })).toBeVisible();
+    // Log out: the session is gone and /write is no longer reachable.
+    await page.getByRole("button", { name: "Log out" }).click();
+    await expect(page.getByRole("link", { name: "Log in" })).toBeVisible();
+    await expect(page.getByText(/Signed in as/)).toHaveCount(0);
+    await page.goto(`${BASE}/write`);
+    await expect(page).toHaveURL(`${BASE}/login`);
+
+    // Log back in with the same account.
+    await logIn(page);
+  });
+});
+
+for (const { name, viewport } of otherViewports) {
+  test.describe(`publish flow — ${name}`, () => {
+    test.use({ viewport });
+
+    test("a registered user can log in and publish a post", async ({ page }) => {
+      await logIn(page);
+      await publishAndCheckFeed(page, `Hello from ${name} (${Date.now()})`);
     });
   });
 }
