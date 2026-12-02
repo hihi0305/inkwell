@@ -9,6 +9,7 @@ import { UserRepository } from "../repositories/user.repository.js";
 import { assertNonEmpty, ValidationError } from "../utils/validation.js";
 import { TokenService } from "./token.service.js";
 import { logger } from "../lib/logger.js";
+import { toPublicUser } from "../dto/user.dto.js";
 
 class EmailAlreadyRegisteredError extends Error {}
 class WeakPasswordError extends Error {}
@@ -45,8 +46,8 @@ export const AuthService = {
     }
 
     const tokens = TokenService.issueTokens(user);
-	const { passwordHash: _, ...safeUser } = user; // Prevent the password hash from being exposed to the frontend.
-    return { user: safeUser, ...tokens };
+    // Allowlist, not denylist: only id and displayName leave the server.
+    return { user: toPublicUser(user), ...tokens };
   },
 
   async login({ email, password }) {
@@ -60,8 +61,7 @@ export const AuthService = {
     }
 
     const tokens = TokenService.issueTokens(user);
-	const { passwordHash: _, ...safeUser } = user; // Prevent the password hash from being exposed to the frontend.
-    return { user: safeUser, ...tokens };
+    return { user: toPublicUser(user), ...tokens };
   },
 };
 

@@ -26,12 +26,36 @@ jest.unstable_mockModule("../token.service.js", () => ({
   TokenService: mockTokenService,
 }));
 
+// The structured logger is a side effect, not AuthService's own logic:
+// a stub keeps failed-login tests quiet and lets them assert the warning.
+const mockLogger = { warn: jest.fn() };
+
+jest.unstable_mockModule("../../lib/logger.js", () => ({
+  logger: mockLogger,
+}));
+
+const bcrypt = (await import("bcrypt")).default;
+
 const {
   AuthService,
   EmailAlreadyRegisteredError,
   WeakPasswordError,
+  InvalidCredentialsError,
   ValidationError,
 } = await import("../auth.service.js");
+
+// A full database row, private fields included, as UserRepository returns it.
+function userRow(overrides = {}) {
+  return {
+    id: "u1",
+    email: "a@x.com",
+    displayName: "Alice",
+    passwordHash: "stored-hash",
+    isVerified: false,
+    createdAt: new Date("2026-01-15T12:00:00Z"),
+    ...overrides,
+  };
+}
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -117,5 +141,64 @@ describe("AuthService.register", () => {
         password: "correcthorse",
       })
     ).rejects.toBeInstanceOf(EmailAlreadyRegisteredError);
+  });
+});
+
+describe("AuthService.login", () => {
+  test("rejects a wrong password with InvalidCredentialsError and logs a warning, without crashing", async () => {
+    const passwordHash = await bcrypt.hash("correcthorse", 4);
+    mockUserRepository.findByEmail.mockResolvedValue(userRow({ passwordHash }));
+
+    await expect(
+      AuthService.login({ email: "a@x.com", password: "wrong-password" })
+    ).rejects.toBeInstanceOf(InvalidCredentialsError);
+
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "auth.login.failed" }),
+      expect.any(String)
+    );
+  });
+
+  test("rejects an unknown email with InvalidCredentialsError", async () => {
+    mockUserRepository.findByEmail.mockResolvedValue(null);
+
+    await expect(
+      AuthService.login({ email: "nobody@x.com", password: "correcthorse" })
+    ).rejects.toBeInstanceOf(InvalidCredentialsError);
+  });
+
+  test("issues tokens for the correct password", async () => {
+    const passwordHash = await bcrypt.hash("correcthorse", 4);
+    mockUserRepository.findByEmail.mockResolvedValue(userRow({ passwordHash }));
+
+    const result = await AuthService.login({ email: "a@x.com", password: "correcthorse" });
+
+    expect(result.accessToken).toBe("fake-access");
+    expect(result.refreshToken).toBe("fake-refresh");
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+});
+
+describe("AuthService returns only the public user (CLAUDE.md Rule 2)", () => {
+  test("register returns exactly { id, displayName }", async () => {
+    mockUserRepository.findByEmail.mockResolvedValue(null);
+    mockUserRepository.create.mockResolvedValue(userRow());
+
+    const result = await AuthService.register({
+      email: "a@x.com",
+      displayName: "Alice",
+      password: "correcthorse",
+    });
+
+    expect(result.user).toEqual({ id: "u1", displayName: "Alice" });
+  });
+
+  test("login returns exactly { id, displayName }", async () => {
+    const passwordHash = await bcrypt.hash("correcthorse", 4);
+    mockUserRepository.findByEmail.mockResolvedValue(userRow({ passwordHash }));
+
+    const result = await AuthService.login({ email: "a@x.com", password: "correcthorse" });
+
+    expect(result.user).toEqual({ id: "u1", displayName: "Alice" });
   });
 });
