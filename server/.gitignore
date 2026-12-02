@@ -4,3 +4,6 @@ node_modules
 .env.*
 
 /src/generated/prisma
+
+# Jest coverage reports (npm test -- --coverage); CI uploads its own as an artifact
+/coverage/
